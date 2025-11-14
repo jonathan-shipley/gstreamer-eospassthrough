@@ -4,13 +4,21 @@
 #include "gst/gstbin.h"
 #include "gst/gstcaps.h"
 #include "gst/gstelement.h"
+#include "gst/gstelementfactory.h"
 #include "gst/gstevent.h"
 #include "gst/gstghostpad.h"
 #include "gst/gstinfo.h"
 #include "gst/gstobject.h"
 #include "gst/gstpad.h"
 #include "gst/gstpadtemplate.h"
+#include "gst/gstplugin.h"
+#include "gst/gstpluginfeature.h"
+#include "gst/gstversion.h"
 #include <gst/gst.h>
+
+#ifndef PACKAGE
+#define PACKAGE "eospassthrough"
+#endif
 
 GST_DEBUG_CATEGORY_STATIC(eospassthrough_debug);
 #define GST_CAT_DEFAULT eospassthrough_debug
@@ -33,7 +41,7 @@ G_DEFINE_TYPE(GstEosPassthroughBin, gst_eos_passthrough_bin, GST_TYPE_BIN)
 
 static inline void update_primary_ptr(GstEosPassthroughBin *self) {
   self->PrimaryInternalSink = NULL;
-  if (self->PrimaryInternalSink < 0 ||
+  if (self->PrimaryIndex < 0 ||
       (guint)self->PrimaryIndex >= self->InternalSinks->len) {
     return;
   }
@@ -43,6 +51,10 @@ static inline void update_primary_ptr(GstEosPassthroughBin *self) {
 
 static GstPadProbeReturn on_sink_event(GstPad *pad, GstPadProbeInfo *info,
                                        gpointer user_data) {
+  g_assert(pad != NULL);
+  g_assert(info != NULL);
+  g_assert(user_data != NULL);
+
   GstEosPassthroughBin *self = (GstEosPassthroughBin *)user_data;
   if (!(GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM)) {
     return GST_PAD_PROBE_OK;
@@ -71,11 +83,13 @@ static GstPadProbeReturn on_sink_event(GstPad *pad, GstPadProbeInfo *info,
 
 static GstPad *request_new_pad(GstElement *element, GstPadTemplate *template,
                                const gchar *name, const GstCaps *caps) {
+  g_assert(element != NULL);
+  g_assert(template != NULL);
+
   GstEosPassthroughBin *self = (GstEosPassthroughBin *)element;
 
-  // todo: replace the get request pad with below since it's deprecated
-  // gst_element_request_pad_simple
-  GstPad *comp_sink = gst_element_get_request_pad(self->Compositor, "sink_%u");
+  GstPad *comp_sink =
+      gst_element_request_pad_simple(self->Compositor, "sink_%u");
   if (!comp_sink) {
     GST_ERROR_OBJECT(self, "Failed to request sink pad from compositor");
     return NULL;
@@ -97,6 +111,7 @@ static GstPad *request_new_pad(GstElement *element, GstPadTemplate *template,
     gst_object_unref(ghost);
     gst_element_release_request_pad(self->Compositor, comp_sink);
     gst_object_unref(comp_sink);
+    return NULL;
   }
 
   g_ptr_array_add(self->InternalSinks, gst_object_ref(comp_sink));
@@ -107,11 +122,14 @@ static GstPad *request_new_pad(GstElement *element, GstPadTemplate *template,
 }
 
 static void release_pad(GstElement *element, GstPad *pad) {
+  g_assert(element != NULL);
+  g_assert(pad != NULL);
+
   GstEosPassthroughBin *self = (GstEosPassthroughBin *)element;
   GstPad *target = gst_ghost_pad_get_target(GST_GHOST_PAD(pad));
   if (target) {
     for (guint i = 0; i < self->InternalSinks->len; ++i) {
-      if (g_ptr_array_index(self->InternalSinks, i)) {
+      if (g_ptr_array_index(self->InternalSinks, i) == target) {
         g_ptr_array_remove_index(self->InternalSinks, i);
         break;
       }
@@ -127,6 +145,10 @@ enum { PROP_0, PROP_PRIMARY_INDEX };
 
 static void set_property(GObject *object, guint prop_id, const GValue *value,
                          GParamSpec *pspec) {
+  g_assert(object != NULL);
+  g_assert(value != NULL);
+  g_assert(pspec != NULL);
+
   GstEosPassthroughBin *self = (GstEosPassthroughBin *)object;
   switch (prop_id) {
   case PROP_PRIMARY_INDEX:
@@ -140,6 +162,10 @@ static void set_property(GObject *object, guint prop_id, const GValue *value,
 
 static void get_property(GObject *object, guint prop_id, GValue *value,
                          GParamSpec *pspec) {
+  g_assert(object != NULL);
+  g_assert(value != NULL);
+  g_assert(pspec != NULL);
+
   GstEosPassthroughBin *self = (GstEosPassthroughBin *)object;
   switch (prop_id) {
   case PROP_PRIMARY_INDEX:
@@ -171,6 +197,8 @@ static void gst_eos_passthrough_bin_init(GstEosPassthroughBin *self) {
 }
 
 static void dispose(GObject *object) {
+  g_assert(object != NULL);
+
   GstEosPassthroughBin *self = (GstEosPassthroughBin *)object;
   if (self->InternalSinks) {
     g_ptr_array_free(self->InternalSinks, TRUE);
@@ -198,7 +226,7 @@ gst_eos_passthrough_bin_class_init(GstEosPassthroughBinClass *klass) {
   gst_element_class_set_static_metadata(
       element_class, "EOS Passthrough Bin", "Bin/Video/Compositor",
       "Wraps Compositor; ends when primary pad sees EOS",
-      "Jonathan Shipley <jonathan.shipey@flocksafey.com>");
+      "Jonathan Shipley <jonathan.shipley@flocksafety.com>");
 
   GstCaps *any = gst_caps_new_any();
   GstPadTemplate *src_t =
@@ -215,4 +243,18 @@ gst_eos_passthrough_bin_class_init(GstEosPassthroughBinClass *klass) {
   element_class->release_pad = release_pad;
 }
 
-static gboolean plugin_init(GstPlugin *plugin) {}
+static gboolean plugin_init(GstPlugin *plugin) {
+  GST_DEBUG_CATEGORY_INIT(eospassthrough_debug, "eospassthrough", 0,
+                          "EOS Passthrough bin");
+  gboolean ok = gst_element_register(plugin, "eospassthrough", GST_RANK_NONE,
+                                     gst_eos_passthrough_bin_get_type());
+  if (!ok) {
+    g_warning("gst_element_register(eospassthrough) failed.");
+  }
+  return ok;
+}
+
+GST_PLUGIN_DEFINE(GST_VERSION_MAJOR, GST_VERSION_MINOR, eospassthrough,
+                  "Bin wrapper around compositor; ends when primary pad EOS",
+                  plugin_init, "0.1.0", "LGPL", "eospassthrough",
+                  "https://example.local")
