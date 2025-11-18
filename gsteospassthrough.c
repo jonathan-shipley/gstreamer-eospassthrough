@@ -40,13 +40,16 @@ typedef struct {
 G_DEFINE_TYPE(GstEosPassthroughBin, gst_eos_passthrough_bin, GST_TYPE_BIN)
 
 static inline void update_primary_ptr(GstEosPassthroughBin *self) {
+  GST_OBJECT_LOCK(self);
   self->PrimaryInternalSink = NULL;
   if (self->PrimaryIndex < 0 ||
       (guint)self->PrimaryIndex >= self->InternalSinks->len) {
+    GST_OBJECT_UNLOCK(self);
     return;
   }
   self->PrimaryInternalSink =
       g_ptr_array_index(self->InternalSinks, self->PrimaryIndex);
+  GST_OBJECT_UNLOCK(self);
 }
 
 static GstPadProbeReturn on_sink_event(GstPad *pad, GstPadProbeInfo *info,
@@ -63,21 +66,28 @@ static GstPadProbeReturn on_sink_event(GstPad *pad, GstPadProbeInfo *info,
   if (GST_EVENT_TYPE(event) != GST_EVENT_EOS) {
     return GST_PAD_PROBE_OK;
   }
+  // There is an unlikely scenario where set_property and/or release_pad could
+  // change PrimaryInternalSink concurrently
+  GST_OBJECT_LOCK(self);
   if (pad != self->PrimaryInternalSink) {
+    GST_OBJECT_UNLOCK(self);
     return GST_PAD_PROBE_OK;
   }
+  GST_OBJECT_UNLOCK(self);
 
   if (!g_atomic_int_compare_and_exchange(&self->Draining, 0, 1)) {
     GST_DEBUG_OBJECT(self, "Already draining");
     return GST_PAD_PROBE_OK;
   }
   GST_INFO_OBJECT(self, "Primary pad EOS -> injecting EOS to other pads");
+  GST_OBJECT_LOCK(self);
   for (guint i = 0; i < self->InternalSinks->len; ++i) {
     GstPad *q = g_ptr_array_index(self->InternalSinks, i);
     if (q != pad) {
       gst_pad_send_event(q, gst_event_new_eos());
     }
   }
+  GST_OBJECT_UNLOCK(self);
   return GST_PAD_PROBE_OK;
 }
 
@@ -114,7 +124,7 @@ static GstPad *request_new_pad(GstElement *element, GstPadTemplate *template,
     return NULL;
   }
 
-  g_ptr_array_add(self->InternalSinks, gst_object_ref(comp_sink));
+  g_ptr_array_add(self->InternalSinks, comp_sink);
   gst_pad_add_probe(comp_sink, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
                     on_sink_event, self, NULL);
   update_primary_ptr(self);
@@ -128,12 +138,14 @@ static void release_pad(GstElement *element, GstPad *pad) {
   GstEosPassthroughBin *self = (GstEosPassthroughBin *)element;
   GstPad *target = gst_ghost_pad_get_target(GST_GHOST_PAD(pad));
   if (target) {
+    GST_OBJECT_LOCK(self);
     for (guint i = 0; i < self->InternalSinks->len; ++i) {
       if (g_ptr_array_index(self->InternalSinks, i) == target) {
         g_ptr_array_remove_index(self->InternalSinks, i);
         break;
       }
     }
+    GST_OBJECT_UNLOCK(self);
     gst_element_release_request_pad(self->Compositor, target);
     gst_object_unref(target);
   }
@@ -207,6 +219,26 @@ static void dispose(GObject *object) {
   G_OBJECT_CLASS(gst_eos_passthrough_bin_parent_class)->dispose(object);
 }
 
+static GstStateChangeReturn
+gst_eos_passthrough_bin_change_state(GstElement *element,
+                                     GstStateChange transition) {
+  GstStateChangeReturn ret;
+  GstEosPassthroughBin *self = (GstEosPassthroughBin *)element;
+
+  switch (transition) {
+  case GST_STATE_CHANGE_PAUSED_TO_READY:
+  case GST_STATE_CHANGE_READY_TO_NULL:
+    g_atomic_int_set(&self->Draining, 0);
+    break;
+  default:
+    break;
+  }
+
+  ret = GST_ELEMENT_CLASS(gst_eos_passthrough_bin_parent_class)
+            ->change_state(element, transition);
+  return ret;
+}
+
 static void
 gst_eos_passthrough_bin_class_init(GstEosPassthroughBinClass *klass) {
   GObjectClass *gobject_class = G_OBJECT_CLASS(klass);
@@ -232,6 +264,7 @@ gst_eos_passthrough_bin_class_init(GstEosPassthroughBinClass *klass) {
   GstPadTemplate *src_t =
       gst_pad_template_new("src", GST_PAD_SRC, GST_PAD_ALWAYS, any);
   gst_element_class_add_pad_template(element_class, src_t);
+  gst_caps_unref(any);
 
   GstCaps *sinks_caps = gst_caps_from_string("video/x-raw");
   GstPadTemplate *sink_t = gst_pad_template_new("sink_%u", GST_PAD_SINK,
@@ -241,6 +274,7 @@ gst_eos_passthrough_bin_class_init(GstEosPassthroughBinClass *klass) {
 
   element_class->request_new_pad = request_new_pad;
   element_class->release_pad = release_pad;
+  element_class->change_state = gst_eos_passthrough_bin_change_state;
 }
 
 static gboolean plugin_init(GstPlugin *plugin) {
